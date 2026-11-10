@@ -8,13 +8,7 @@ import (
 
 	"waveloggate/internal/debug"
 	"waveloggate/internal/wavelog"
-
-	"github.com/gen2brain/beeep"
 )
-
-func init() {
-	beeep.AppName = "WavelogGate"
-}
 
 // QSOResult shows a system notification for a QSO logging result.
 // It never returns an error and recovers any panic from the underlying
@@ -60,7 +54,7 @@ func QSOResult(r *wavelog.QSOResult) {
 		body = fmt.Sprintf("✗ %s: %s", call, reason)
 	}
 
-	if err := beeep.Notify(title, body, ""); err != nil {
+	if err := alert(title, body); err != nil {
 		debug.Log("[NOTIFY] %v", err)
 	}
 }

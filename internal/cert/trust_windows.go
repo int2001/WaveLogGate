@@ -6,20 +6,46 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
-	"os/exec"
-	"strings"
-	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
-const createNoWindow = 0x08000000
-
-func hiddenCmd(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindow,
+// certInStore reports whether a certificate with the given SHA-1 thumbprint
+// exists in the named certificate store. Uses the native CryptoAPI instead of
+// shelling out to certutil, which trips antivirus ML heuristics.
+func certInStore(thumbprint [sha1.Size]byte) bool {
+	name, err := windows.UTF16PtrFromString("Root")
+	if err != nil {
+		return false
 	}
-	return cmd
+
+	// Same store certutil uses by default (no -user flag): Local Machine Root.
+	store, err := windows.CertOpenStore(
+		windows.CERT_STORE_PROV_SYSTEM,
+		0, // encoding type is ignored for system stores
+		0, // default cryptographic provider
+		windows.CERT_SYSTEM_STORE_LOCAL_MACHINE|windows.CERT_STORE_READONLY_FLAG,
+		uintptr(unsafe.Pointer(name)),
+	)
+	if err != nil {
+		return false
+	}
+	defer windows.CertCloseStore(store, 0)
+
+	var prev *windows.CertContext
+	for {
+		ctx, _ := windows.CertEnumCertificatesInStore(store, prev)
+		if ctx == nil {
+			return false // enumeration finished (or failed)
+		}
+		prev = ctx // freed by the next CertEnumCertificatesInStore call
+		if sha1.Sum(unsafe.Slice(ctx.EncodedCert, ctx.Length)) == thumbprint {
+			windows.CertFreeCertificateContext(ctx)
+			return true
+		}
+	}
 }
 
 // IsCertInstalled reports whether the exact Root CA (matched by SHA-1 thumbprint)
@@ -37,37 +63,43 @@ func IsCertInstalled(caCertPath string) bool {
 	if err != nil {
 		return false
 	}
-
-	// Windows certutil uses the SHA-1 thumbprint (no colons, uppercase).
-	thumbprint := fmt.Sprintf("%X", sha1.Sum(caCert.Raw))
-
-	out, err := hiddenCmd("certutil", "-store", "Root").Output()
-	if err != nil || len(out) == 0 {
-		return false
-	}
-	return strings.Contains(strings.ToUpper(string(out)), strings.ToUpper(thumbprint))
+	return certInStore(sha1.Sum(caCert.Raw))
 }
 
-// Install adds the Root CA to the Windows Trusted Root store via a UAC-elevated
-// certutil call. The UAC dialog appears automatically — no manual steps needed.
+// Install adds the Root CA to the Windows Trusted Root store by launching an
+// elevated certutil via ShellExecute with the "runas" verb (native UAC prompt —
+// no PowerShell involved). It then polls the store until the thumbprint
+// appears or a timeout is reached, since ShellExecute returns immediately
+// once the UAC prompt is accepted.
 func Install(caCertPath string) InstallResult {
-	// PowerShell: start certutil elevated, wait for it to finish.
-	psArgs := fmt.Sprintf(
-		"Start-Process -FilePath certutil -ArgumentList '-addstore','Root','%s' -Verb RunAs -Wait",
-		strings.ReplaceAll(caCertPath, `'`, `''`),
-	)
+	verb, _ := windows.UTF16PtrFromString("runas")
+	file, _ := windows.UTF16PtrFromString("certutil")
+	args, _ := windows.UTF16PtrFromString(fmt.Sprintf(`-addstore Root "%s"`, caCertPath))
 
-	out, err := hiddenCmd("powershell", "-NoProfile", "-NonInteractive",
-		"-Command", psArgs).CombinedOutput()
-	if err != nil {
+	if err := windows.ShellExecute(0, verb, file, args, nil, windows.SW_HIDE); err != nil {
 		return InstallResult{
 			Success: false,
-			Message: "Installation failed: " + strings.TrimSpace(string(out)),
+			Message: "Installation failed — UAC prompt declined? " + err.Error(),
 			Command: `certutil -addstore Root "` + caCertPath + `"`,
 		}
 	}
+
+	// certutil runs asynchronously once the UAC prompt is accepted. Poll until
+	// the thumbprint shows up in the store (user may sit on the prompt a while).
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if IsCertInstalled(caCertPath) {
+			return InstallResult{
+				Success: true,
+				Message: "Certificate installed. Please restart your browser.",
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
 	return InstallResult{
-		Success: true,
-		Message: "Certificate installed. Please restart your browser.",
+		Success: false,
+		Message: "Timed out waiting for installation — did you accept the UAC prompt? Install manually:",
+		Command: `certutil -addstore Root "` + caCertPath + `"`,
 	}
 }

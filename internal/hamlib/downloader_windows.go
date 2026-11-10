@@ -12,104 +12,47 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/windows/registry"
+
 	"waveloggate/internal/debug"
 )
 
-// listWindowsCOMPorts reads COM ports from the Windows device map registry key.
-// This avoids opening any serial ports (which can block indefinitely on
-// Bluetooth/USB virtual COM ports).
+// listWindowsCOMPorts reads COM ports from the Windows device map registry key
+// via the native registry API. This avoids opening any serial ports (which can
+// block indefinitely on Bluetooth/USB virtual COM ports) and avoids spawning
+// helper processes (reg.exe / PowerShell), which trip antivirus ML heuristics.
 func listWindowsCOMPorts() []string {
-	debug.Log("[HAMLIB] GetSerialPorts called - attempting registry query")
+	debug.Log("[HAMLIB] GetSerialPorts called - reading SERIALCOMM registry key")
 
-	// Method 1: Try registry query with increased timeout (2 seconds)
-	// This is more reliable on slower systems or with antivirus scanning
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	regCmd := exec.CommandContext(ctx, "reg", "query", `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM`)
-	regCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	out, err := regCmd.Output()
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DEVICEMAP\SERIALCOMM`, registry.QUERY_VALUE)
 	if err != nil {
-		debug.Log("[HAMLIB] Registry query failed: %v", err)
-		// Provide more specific error message
-		if ctx.Err() == context.DeadlineExceeded {
-			debug.Log("[HAMLIB] Registry query timed out - system may be slow or have antivirus scanning")
-		}
-		// Try PowerShell fallback method
-		return listWindowsCOMPortsPowerShell()
+		debug.Log("[HAMLIB] cannot open SERIALCOMM: %v", err)
+		return []string{}
 	}
+	defer k.Close()
 
-	debug.Log("[HAMLIB] Registry query succeeded, parsing results")
-
-	// Each value line looks like:
-	//   \Device\Serial0    REG_SZ    COM1
-	var ports []string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.Contains(line, "REG_SZ") {
-			continue
-		}
-		parts := strings.Fields(line)
-		// Last field is the COM port name.
-		if len(parts) > 0 {
-			last := strings.TrimRight(parts[len(parts)-1], "\r")
-			if strings.HasPrefix(strings.ToUpper(last), "COM") {
-				ports = append(ports, last)
-			}
-		}
-	}
-
-	if len(ports) > 0 {
-		debug.Log("[HAMLIB] Found %d COM ports via registry: %v", len(ports), ports)
-		return ports
-	}
-
-	debug.Log("[HAMLIB] Registry query returned no ports, trying PowerShell fallback")
-	return listWindowsCOMPortsPowerShell()
-}
-
-// listWindowsCOMPortsPowerShell uses PowerShell as a fallback method to enumerate COM ports.
-// This can work when registry access is restricted.
-func listWindowsCOMPortsPowerShell() []string {
-	debug.Log("[HAMLIB] Trying PowerShell COM port enumeration")
-
-	// PowerShell command to get COM ports using WMI
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "powershell",
-		"-NoProfile", "-NonInteractive",
-		"-Command", "[System.IO.Ports.SerialPort]::GetPortNames()")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-
-	output, err := cmd.Output()
+	names, err := k.ReadValueNames(-1)
 	if err != nil {
-		debug.Log("[HAMLIB] PowerShell COM port query failed: %v", err)
-		// Return empty list - no COM ports or no access
+		debug.Log("[HAMLIB] cannot enumerate SERIALCOMM values: %v", err)
 		return []string{}
 	}
 
 	var ports []string
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line != "" && strings.HasPrefix(line, "COM") {
-			// PowerShell returns lines like "COM1" directly
-			ports = append(ports, line)
+	for _, name := range names {
+		port, _, err := k.GetStringValue(name)
+		if err == nil && strings.HasPrefix(strings.ToUpper(port), "COM") {
+			ports = append(ports, port)
 		}
 	}
+	sort.Strings(ports)
 
-	if len(ports) > 0 {
-		debug.Log("[HAMLIB] Found %d COM ports via PowerShell: %v", len(ports), ports)
-		return ports
-	}
-
-	debug.Log("[HAMLIB] Both registry and PowerShell methods failed or returned no ports")
-	return []string{}
+	debug.Log("[HAMLIB] Found %d COM ports via registry: %v", len(ports), ports)
+	return ports
 }
 
 // CanDownload reports whether automatic rigctld download is supported on this platform.
